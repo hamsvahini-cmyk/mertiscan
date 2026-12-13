@@ -1,22 +1,14 @@
-from ocr_engine import run_ocr
+from ocr_engine import load_image
+import numpy as np
+import pytest
 
-print("==============================")
-print("EASYOCR TEST")
-print("==============================")
 
-image_path = "test.jpg"
+def test_load_image_accepts_numpy_array():
+    image = np.zeros((20, 20, 3), dtype=np.uint8)
+    loaded = load_image(image)
+    assert loaded.shape == image.shape
 
-print(f"Testing image: {image_path}")
-print("Starting OCR...")
 
-results = run_ocr(image_path)
-
-print(f"\nTotal detections: {len(results)}")
-print("\n--- OCR TEXT ---")
-
-for i, item in enumerate(results, 1):
-    print(f"{i}. {item['text']}  | confidence: {item['confidence']:.2f}")
-
-print("\n==============================")
-print("OCR TEST COMPLETE")
-print("==============================")
+def test_load_image_rejects_unsupported_input():
+    with pytest.raises(ValueError):
+        load_image(object())
