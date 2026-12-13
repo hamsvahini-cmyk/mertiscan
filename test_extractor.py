@@ -1,28 +1,17 @@
-import json
-from ocr_engine import run_ocr
 from extractor import extract_product_label
-from compliance_engine import evaluate_compliance
 
-def test_pipeline():
-    image_path = "test.jpg"
-    print(f"--- Running Full Pipeline Test on {image_path} ---")
-    
-    # 1. OCR Execution
-    ocr_results = run_ocr(image_path)
-    print(f"Total Unique Detections: {len(ocr_results)}")
-    
-    # 2. Field Extraction
-    structured_json = extract_product_label(ocr_results)
-    
-    # 3. Compliance Assessment
-    compliance_report = evaluate_compliance(structured_json)
-    
-    # 4. Display Outputs
-    print("\n--- Extracted Label JSON ---")
-    print(json.dumps(structured_json, indent=2))
-    
-    print("\n--- Legal Assessment Output ---")
-    print(json.dumps(compliance_report, indent=2))
 
-if __name__ == "__main__":
-    test_pipeline()
+def test_extractor_handles_empty_ocr_results():
+    result = extract_product_label([])
+    assert "product_label" in result
+    assert result["product_label"]["food_name"] == "Not detected"
+
+
+def test_extractor_accepts_easyocr_style_results():
+    results = [
+        [[[0, 0], [100, 0], [100, 20], [0, 20]], "Potato Chips", 0.95],
+        [[[0, 30], [100, 30], [100, 50], [0, 50]], "Net Quantity 50 g", 0.9],
+    ]
+    result = extract_product_label(results)
+    assert "product_label" in result
+    assert result["product_label"]["net_quantity"]["unit"] == "g"

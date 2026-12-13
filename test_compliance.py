@@ -1,52 +1,70 @@
-import json
-import cv2
-from ocr_engine import run_ocr, convert_to_extractor_format
-from extractor import extract_structured_data
-from compliance_engine import load_compliance_rules, evaluate_compliance
+from compliance_engine import evaluate_compliance
 
-def run_full_pipeline(image_path):
-    print("=" * 50)
-    print("SIH26034 PACKAGED FOOD COMPLIANCE CHECKER")
-    print("=" * 50)
 
-    # 1. Read Image
-    print("\n[1/4] Loading Image...")
-    image = cv2.imread(image_path)
-    if image is None:
-        print(f"Error: Could not load image from {image_path}")
-        return
-
-    # 2. Run OCR
-    print("[2/4] Running EasyOCR Engine...")
-    ocr_results = run_ocr(image)
-    extractor_format = convert_to_extractor_format(ocr_results)
-
-    # 3. Extract Structured Fields
-    print("[3/4] Extracting Label Fields to JSON Schema...")
-    structured_label = extract_structured_data(extractor_format)
-
-    # 4. Evaluate Legal Rules
-    print("[4/4] Evaluating Legal Metrology & FSSAI Rules...")
-    rules_data = load_compliance_rules()
-    compliance_report = evaluate_compliance(structured_label, rules_data)
-
-    # Full Output
-    final_output = {
-        "extracted_product_label": structured_label["product_label"],
-        "compliance_report": compliance_report
+def test_compliance_evaluates_configured_rules_once():
+    rules = [
+        {
+            "id": "RULE_NAME",
+            "field": "food_name",
+            "requirement": "Food name should be declared.",
+            "legal_reference": "Test reference",
+            "check_type": "presence",
+            "automation_level": "HIGH",
+            "failure_status": "POTENTIAL_VIOLATION",
+        },
+        {
+            "id": "RULE_QUANTITY_UNIT",
+            "field": "quantity_unit",
+            "requirement": "Quantity unit should be declared.",
+            "check_type": "format",
+            "automation_level": "HIGH",
+            "failure_status": "POTENTIAL_VIOLATION",
+        },
+    ]
+    data = {
+        "product_label": {
+            "food_name": "Potato Chips",
+            "net_quantity": {"value": "50", "unit": "g"},
+        }
     }
 
-    print("\n================ COMPLIANCE ASSESSMENT REPORT ================")
-    print(f"OVERALL STATUS : {compliance_report['overall_status']}")
-    print(f"SUMMARY        : {json.dumps(compliance_report['summary'], indent=2)}")
-    print("\nRULE EVALUATIONS:")
-    for item in compliance_report["assessments"]:
-        print(f" - [{item['status']}] {item['rule_id']}: {item['reason']}")
+    report = evaluate_compliance(data, rules)
 
-    with open("full_compliance_output.json", "w", encoding="utf-8") as f:
-        json.dump(final_output, f, indent=2)
+    assert report["total_rules_checked"] == 2
+    assert len({item["rule_id"] for item in report["assessments"]}) == 2
+    assert report["assessments"][0]["status"] == "COMPLIANT"
+    assert report["assessments"][1]["status"] == "NEEDS_REVIEW"
+    assert report["summary"]["compliant"] == 1
 
-    print("\nSaved report to full_compliance_output.json")
 
-if __name__ == "__main__":
-    run_full_pipeline("test.jpg")
+def test_missing_ocr_field_is_review_not_automatic_violation():
+    rules = [{
+        "id": "RULE_MRP",
+        "field": "maximum_retail_price",
+        "requirement": "MRP should be declared.",
+        "failure_status": "POTENTIAL_VIOLATION",
+        "check_type": "presence",
+        "automation_level": "HIGH",
+    }]
+    report = evaluate_compliance({"product_label": {}}, rules)
+    assert report["overall_status"] == "NEEDS_REVIEW"
+    assert report["assessments"][0]["status"] == "NEEDS_REVIEW"
+
+
+def test_extractor_field_aliases_are_resolved():
+    rules = [
+        {"id": "CONTACT", "field": "consumer_complaint_contact", "requirement": "Contact"},
+        {"id": "IMPORTER", "field": "importer_details", "requirement": "Importer"},
+        {"id": "ROLES", "field": "manufacturer_packer_importer", "requirement": "Roles"},
+    ]
+    data = {
+        "product_label": {
+            "consumer_contact": {"telephone": "9876543210", "email": "Not detected"},
+            "importer": {"name": "Importer Co", "address": "India"},
+            "manufacturer": {"name": "Maker Co"},
+            "packer": {"name": "Packer Co"},
+        }
+    }
+    report = evaluate_compliance(data, rules)
+    assert len(report["assessments"]) == 3
+    assert all(item["status"] == "NEEDS_REVIEW" for item in report["assessments"])

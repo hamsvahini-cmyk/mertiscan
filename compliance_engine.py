@@ -1,212 +1,155 @@
 import json
 import os
 
+
 def load_rules():
-    """
-    Loads rules from legal_data/compliance_rules.json if present.
-    The file structure is: {"rules": [ {id, field, requirement, legal_reference, failure_status, ...}, ... ]}
-    Returns the list under the "rules" key (or [] if missing/unreadable).
-    """
+    """Load configured compliance rules from the repository's legal_data folder."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
     rules_path = os.path.join(base_dir, "legal_data", "compliance_rules.json")
+    try:
+        with open(rules_path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        rules = data.get("rules", [])
+        return rules if isinstance(rules, list) else []
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"Warning: Could not load compliance_rules.json: {error}")
+        return []
 
-    if os.path.exists(rules_path):
-        try:
-            with open(rules_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data.get("rules", [])
-        except Exception as e:
-            print(f"Warning: Could not load compliance_rules.json: {e}")
-    return []
+
+# Backwards-compatible name used by an older pipeline script.
+load_compliance_rules = load_rules
+
+
+def _has_detected_value(value):
+    """Check strings and nested dictionaries for an actual extracted value."""
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return any(_has_detected_value(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_detected_value(item) for item in value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "not detected", "none", "null")
+    return True
+
+
+def _get_rule_value(label, field_name):
+    """Resolve rule-dataset field names to the extractor's real output schema."""
+    aliases = {
+        "consumer_complaint_contact": "consumer_contact",
+        "importer_details": "importer",
+    }
+
+    if field_name == "quantity_unit":
+        quantity = label.get("net_quantity", {})
+        return quantity.get("unit") if isinstance(quantity, dict) else None
+
+    if field_name == "manufacturer_packer_importer":
+        return {
+            "manufacturer": label.get("manufacturer"),
+            "packer": label.get("packer"),
+            "importer": label.get("importer"),
+        }
+
+    return label.get(aliases.get(field_name, field_name))
+
+
+def _assess_rule(rule, label):
+    rule_id = rule.get("id", "UNKNOWN_RULE")
+    field_name = rule.get("field")
+    requirement = rule.get("requirement", rule_id)
+    legal_reference = rule.get("legal_reference", "Legal Metrology / FSSAI")
+
+    # Language detection and conditional legal applicability are not reliably
+    # established by the current OCR/extraction pipeline.
+    if field_name == "declaration_language":
+        return {
+            "rule_id": rule_id,
+            "title": requirement,
+            "status": "NEEDS_REVIEW",
+            "reason": "The current OCR pipeline does not verify the legally required declaration language.",
+            "legal_reference": legal_reference,
+        }
+
+    value = _get_rule_value(label, field_name) if field_name else None
+
+    if value == "Needs visual verification":
+        status = "NEEDS_REVIEW"
+        reason = "A possible graphic declaration was identified; verify it visually."
+    elif not _has_detected_value(value):
+        status = "NEEDS_REVIEW"
+        reason = (
+            "The declaration was not detected by OCR. Its absence from the OCR "
+            "output alone is not proof that it is missing from the package."
+        )
+    else:
+        check_type = rule.get("check_type", "presence")
+        automation_level = rule.get("automation_level", "LOW")
+        if check_type == "presence" and automation_level == "HIGH":
+            status = "COMPLIANT"
+            reason = "The required declaration was detected. This is a presence check, not a complete legal verification."
+        else:
+            status = "NEEDS_REVIEW"
+            reason = (
+                "Relevant text was detected, but the current prototype cannot "
+                "fully verify its format, completeness, or legal applicability."
+            )
+
+    return {
+        "rule_id": rule_id,
+        "title": requirement,
+        "status": status,
+        "reason": reason,
+        "legal_reference": legal_reference,
+    }
+
 
 def evaluate_compliance(structured_data, rules_data=None):
     """
-    Evaluates extracted product label data against all configured Legal Metrology & FSSAI rules.
+    Evaluate the extracted product label against the configured rule dataset.
+
+    OCR non-detection is reported as NEEDS_REVIEW rather than automatically
+    treated as a legal violation. Presence-only checks may be marked COMPLIANT
+    when a high-automation rule's declaration is detected.
     """
     label = structured_data.get("product_label", {})
+    if not isinstance(label, dict):
+        label = {}
+
+    rules = load_rules() if rules_data is None else rules_data
+    if isinstance(rules, dict):
+        rules = rules.get("rules", [])
+    if not isinstance(rules, list):
+        rules = []
+
     assessments = []
-
-    if rules_data is None:
-        rules_data = load_rules()
-
-    # Rule 1: FSSAI License Number Check
-    fssai_no = label.get("fssai_license_number", "Not detected")
-    if fssai_no != "Not detected" and len(str(fssai_no)) == 14 and str(fssai_no).isdigit():
-        assessments.append({
-            "rule_id": "FSSAI_LICENSE",
-            "title": "FSSAI License Number",
-            "status": "COMPLIANT",
-            "reason": f"Valid 14-digit FSSAI license detected: {fssai_no}",
-            "legal_reference": "FSSAI (Labelling & Display) Reg 2020, Sec 5(2)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "FSSAI_LICENSE",
-            "title": "FSSAI License Number",
-            "status": "NEEDS_REVIEW",
-            "reason": "FSSAI License number could not be validated on packaging.",
-            "legal_reference": "FSSAI (Labelling & Display) Reg 2020, Sec 5(2)"
-        })
-
-    # Rule 2: Food / Product Name
-    food_name = label.get("food_name", "Not detected")
-    if food_name != "Not detected":
-        assessments.append({
-            "rule_id": "FOOD_NAME",
-            "title": "Product Name Declaration",
-            "status": "COMPLIANT",
-            "reason": f"Product name declared as '{food_name}'.",
-            "legal_reference": "Legal Metrology Rule 6(1)(a) & FSSAI Sec 5(1)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "FOOD_NAME",
-            "title": "Product Name Declaration",
-            "status": "NEEDS_REVIEW",
-            "reason": "Product name missing or obscured in label crop.",
-            "legal_reference": "Legal Metrology Rule 6(1)(a)"
-        })
-
-    # Rule 3: Net Quantity Check
-    net_qty = label.get("net_quantity", {})
-    if isinstance(net_qty, dict) and net_qty.get("value") != "Not detected":
-        assessments.append({
-            "rule_id": "NET_QUANTITY",
-            "title": "Net Quantity Declaration",
-            "status": "COMPLIANT",
-            "reason": f"Net quantity declared: {net_qty.get('value')} {net_qty.get('unit')}",
-            "legal_reference": "Legal Metrology Rule 6(1)(c)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "NET_QUANTITY",
-            "title": "Net Quantity Declaration",
-            "status": "NEEDS_REVIEW",
-            "reason": "Net quantity statement not clearly visible.",
-            "legal_reference": "Legal Metrology Rule 6(1)(c)"
-        })
-
-    # Rule 4: Maximum Retail Price (MRP)
-    mrp = label.get("maximum_retail_price", {})
-    if isinstance(mrp, dict) and mrp.get("value") != "Not detected":
-        assessments.append({
-            "rule_id": "MRP_DECLARATION",
-            "title": "Maximum Retail Price (MRP)",
-            "status": "COMPLIANT",
-            "reason": f"MRP declared: ₹{mrp.get('value')}",
-            "legal_reference": "Legal Metrology Rule 6(1)(e)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "MRP_DECLARATION",
-            "title": "Maximum Retail Price (MRP)",
-            "status": "NEEDS_REVIEW",
-            "reason": "MRP declaration statement not found.",
-            "legal_reference": "Legal Metrology Rule 6(1)(e)"
-        })
-
-    # Rule 5: Consumer Care Contact Information
-    contact = label.get("consumer_contact", {})
-    phone = contact.get("telephone") if isinstance(contact, dict) else "Not detected"
-    email = contact.get("email") if isinstance(contact, dict) else "Not detected"
-    if phone != "Not detected" or email != "Not detected":
-        assessments.append({
-            "rule_id": "CONSUMER_CARE",
-            "title": "Consumer Care Details",
-            "status": "COMPLIANT",
-            "reason": f"Consumer support contact details detected.",
-            "legal_reference": "Legal Metrology Rule 6(1)(aa)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "CONSUMER_CARE",
-            "title": "Consumer Care Details",
-            "status": "NEEDS_REVIEW",
-            "reason": "Consumer care helpline or email not detected.",
-            "legal_reference": "Legal Metrology Rule 6(1)(aa)"
-        })
-
-    # Rule 6: Country of Origin
-    origin = label.get("country_of_origin", "Not detected")
-    if origin != "Not detected":
-        assessments.append({
-            "rule_id": "COUNTRY_OF_ORIGIN",
-            "title": "Country of Origin",
-            "status": "COMPLIANT",
-            "reason": f"Country of origin declared as {origin}.",
-            "legal_reference": "Legal Metrology Rule 6(1)(n)"
-        })
-    else:
-        assessments.append({
-            "rule_id": "COUNTRY_OF_ORIGIN",
-            "title": "Country of Origin",
-            "status": "NEEDS_REVIEW",
-            "reason": "Country of origin field check required.",
-            "legal_reference": "Legal Metrology Rule 6(1)(n)"
-        })
-
-    def _is_detected(value):
-        """True only if the extractor actually found something for this field."""
-        if value is None:
-            return False
-        if isinstance(value, dict):
-            # A nested field (e.g. date_marking, net_quantity) counts as
-            # detected only if at least one of its sub-values is real.
-            return any(
-                v not in (None, "Not detected", "")
-                for v in value.values()
-            )
-        return value not in ("Not detected", "")
-
-    # Dynamically append remaining checks from legal_data/compliance_rules.json
-    evaluated_ids = {a["rule_id"] for a in assessments}
-    for rule in rules_data:
-        r_id = rule.get("id")
-        if not r_id or r_id in evaluated_ids:
+    seen_ids = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
             continue
+        rule_id = rule.get("id")
+        if not rule_id or rule_id in seen_ids:
+            continue
+        seen_ids.add(rule_id)
+        assessments.append(_assess_rule(rule, label))
 
-        title = rule.get("requirement", r_id)
-        legal_reference = rule.get("legal_reference", "Legal Metrology / FSSAI Act")
-        failure_status = rule.get("failure_status", "NEEDS_REVIEW")
+    counts = {
+        "compliant": sum(item["status"] == "COMPLIANT" for item in assessments),
+        "needs_review": sum(item["status"] == "NEEDS_REVIEW" for item in assessments),
+        "potential_violations": sum(item["status"] == "POTENTIAL_VIOLATION" for item in assessments),
+        "not_applicable": sum(item["status"] == "NOT_APPLICABLE" for item in assessments),
+    }
 
-        field_name = rule.get("field")
-        field_value = label.get(field_name) if field_name else None
-
-        if field_name and field_value == "Needs visual verification":
-            status = "NEEDS_REVIEW"
-            reason = (
-                f"{title} — appears as a graphic symbol that OCR cannot "
-                f"reliably read; needs manual visual verification."
-            )
-        elif field_name and _is_detected(field_value):
-            status = "COMPLIANT"
-            reason = f"{title} — detected on packaging."
-        else:
-            status = failure_status if field_name else "NEEDS_REVIEW"
-            reason = f"{title} — pending manual crop verification." if not field_name \
-                else f"{title} — not detected on packaging."
-
-        assessments.append({
-            "rule_id": r_id,
-            "title": title,
-            "status": status,
-            "reason": reason,
-            "legal_reference": legal_reference
-        })
-
-        evaluated_ids.add(r_id)
-
-    # Determine overall status
-    statuses = [a["status"] for a in assessments]
-    if "POTENTIAL_VIOLATION" in statuses:
-        overall = "POTENTIAL_VIOLATION"
-    elif "NEEDS_REVIEW" in statuses:
-        overall = "NEEDS_REVIEW"
+    if counts["potential_violations"]:
+        overall_status = "POTENTIAL_VIOLATION"
+    elif counts["needs_review"]:
+        overall_status = "NEEDS_REVIEW"
     else:
-        overall = "COMPLIANT"
+        overall_status = "COMPLIANT"
 
     return {
-        "overall_status": overall,
+        "overall_status": overall_status,
         "total_rules_checked": len(assessments),
-        "assessments": assessments
+        "summary": counts,
+        "assessments": assessments,
     }

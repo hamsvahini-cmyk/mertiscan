@@ -690,3 +690,7 @@ def extract_structured_data(ocr_results):
 
 def extract_product_label(ocr_results):
     return extract_structured_data(ocr_results)
+
+# Compatibility alias for older standalone scripts.
+# New code should use extract_product_label or extract_structured_data.
+extract_information = extract_structured_data
